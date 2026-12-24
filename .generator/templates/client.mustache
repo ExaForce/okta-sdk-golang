@@ -59,7 +59,29 @@ const (
 type RateLimit struct {
 	Limit     int
 	Remaining int
-	Reset     int64
+	// Reset is the number of seconds from the response to the reset of the window.
+	Reset      int64
+	receivedAt time.Time
+}
+
+// rateLimitWait returns how long to wait before the next request. The wait ends when the
+// window resets, and it is never longer than maxBackoff seconds.
+func rateLimitWait(limit *RateLimit, threshold int32, maxBackoff int64, now time.Time) time.Duration {
+	if limit == nil || limit.Remaining > limit.Limit-int(threshold)*limit.Limit/100 {
+		return 0
+	}
+	maxWait := time.Second * time.Duration(maxBackoff)
+	if limit.receivedAt.IsZero() {
+		return maxWait
+	}
+	wait := time.Second*time.Duration(limit.Reset) - now.Sub(limit.receivedAt)
+	if wait <= 0 {
+		return 0
+	}
+	if wait > maxWait {
+		return maxWait
+	}
+	return wait
 }
 
 // APIClient manages communication with the {{appName}} API v{{version}}
@@ -1140,9 +1162,10 @@ func (c *APIClient) do(ctx context.Context, req *http.Request) (*http.Response, 
 			c.rateLimitLock.Lock()
 			limit := c.rateLimit
 			c.rateLimitLock.Unlock()
-			// If the remaining requests are less than the threshold percentage of the limit, wait for the max backoff
-			if limit != nil && limit.Remaining <= limit.Limit-int(c.cfg.Okta.Client.RateLimit.Threshold)*limit.Limit/100 { // less than threshold
-				timer := time.NewTimer(time.Second * time.Duration(c.cfg.Okta.Client.RateLimit.MaxBackoff))
+			wait := rateLimitWait(limit, c.cfg.Okta.Client.RateLimit.Threshold, c.cfg.Okta.Client.RateLimit.MaxBackoff, time.Now())
+			if wait > 0 {
+				log.Printf("okta rate limit: wait %s before %s, remaining %d of %d", wait.Round(time.Second), req.URL.Path, limit.Remaining, limit.Limit)
+				timer := time.NewTimer(wait)
 				select {
 				case <-ctx.Done():
 					if !timer.Stop() {
@@ -1549,8 +1572,9 @@ func (c *APIClient) parseLimitHeaders(resp *http.Response) (*RateLimit, error) {
 		return nil, err
 	}
 	return &RateLimit{
-		Limit:     limit,
-		Remaining: remaining,
-		Reset:     reset,
+		Limit:      limit,
+		Remaining:  remaining,
+		Reset:      reset,
+		receivedAt: time.Now(),
 	}, nil
 }
